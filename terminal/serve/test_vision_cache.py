@@ -72,11 +72,16 @@ class TrackedLock:
 
 class VisionCacheLifetime(unittest.TestCase):
     @contextlib.contextmanager
-    def service(self):
+    def service(self, start_on_cache_miss=None):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            v = server.Vision.__new__(server.Vision)
-            v.dir, v.lock, v.cache, v.cache_batches = root, threading.RLock(), {}, 0
+            if start_on_cache_miss is None:
+                v = server.Vision.__new__(server.Vision)
+                v.dir, v.lock, v.cache, v.cache_batches = root, threading.RLock(), {}, 0
+            else:
+                with mock.patch.object(server.Vision, "work_dir", return_value=root):
+                    v = server.Vision({"exe": "strata-vision", "mmproj": "m.gguf", "model": "t.gguf", "gpu": True,
+                                       "elastic": True, "start_on_cache_miss": start_on_cache_miss})
             v.stopped = False
             pipe = EncoderPipe(root)
             v.proc = SimpleNamespace(stdin=pipe, stdout=pipe, poll=lambda: None)
@@ -101,6 +106,69 @@ class VisionCacheLifetime(unittest.TestCase):
     def prepare(svc, values, **kwargs):
         messages = [{"role": "user", "content": [{"type": "image", "source": str(i)} for i in values]}]
         return svc.prepare(messages, None, {"enable_thinking": False}, **kwargs)
+
+    @contextlib.contextmanager
+    def elastic_service(self, enabled):
+        with self.service(start_on_cache_miss=enabled) as (svc, v, pipe):
+            proc, v.proc = v.proc, None
+            v.stopped = True
+
+            def start():
+                v.proc, v.stopped = proc, False
+
+            def stop():
+                v.proc, v.stopped = None, True
+
+            svc.engine.info = {"vram_elastic": "1"}
+            svc.engine.vram = mock.Mock(return_value={})
+            with mock.patch.object(v, "restart", side_effect=start) as restart, \
+                    mock.patch.object(v, "unload", side_effect=stop), \
+                    mock.patch.object(svc, "free_vram_mib", return_value=None), \
+                    mock.patch.object(server.time, "sleep"):
+                yield svc, v, pipe, restart
+
+    def test_cached_tool_image_skips_restart_and_vram_in_opt_in(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), self.elastic_service(enabled) as (svc, v, pipe, restart):
+                self.prepare(svc, [1])
+                before = svc.embeddings.path.read_bytes()
+                self.assertEqual(svc._vision_idle_down(force=True), "down")
+                svc.drop_embeddings()
+                restart.reset_mock()
+                svc.engine.vram.reset_mock()
+                messages = [{"role": "tool", "content": [{"type": "image", "source": "1"}]}]
+                svc.prepare(messages, None, {})
+                self.assertEqual(svc.embeddings.path.read_bytes(), before)
+                self.assertEqual(pipe.calls, 1)
+                self.assertEqual(restart.call_count, int(not enabled))
+                self.assertEqual(svc.engine.vram.call_args_list, [] if enabled else [mock.call(v.elastic_mib)])
+
+    def test_mixed_batch_reencodes_missing_entry_and_preserves_order(self):
+        with self.elastic_service(True) as (svc, v, pipe, restart):
+            self.prepare(svc, [1, 2])
+            self.assertEqual(svc._vision_idle_down(force=True), "down")
+            svc.drop_embeddings()
+            next(reversed(v.cache.values()))[0].unlink()
+            restart.reset_mock()
+            with mock.patch.object(v, "normalize", wraps=v.normalize) as normalize:
+                self.prepare(svc, [1, 2, 3, 1])
+                self.assertEqual(normalize.call_count, 4)
+            restart.assert_called_once_with()
+            self.assertEqual(pipe.calls, 4)
+            self.assertEqual(svc.embeddings.path.read_bytes(), b"".join(record(picture(i)) for i in [1, 2, 3, 1]))
+
+    def test_rejected_normalization_does_not_start_reader_in_opt_in(self):
+        with self.elastic_service(True) as (svc, v, pipe, restart):
+            with mock.patch.object(v, "normalize", side_effect=ValueError("invalid image")):
+                with self.assertRaisesRegex(ValueError, "invalid image"):
+                    self.prepare(svc, [4])
+                messages = [{"role": "tool", "content": [{"type": "image", "source": "4"}]}]
+                svc._note_unreadable_tool_images(messages)
+            self.assertIn("image omitted", messages[0]["content"][0]["text"])
+            restart.assert_not_called()
+            svc.engine.vram.assert_not_called()
+            self.assertEqual(pipe.calls, 0)
+            self.assert_idle(svc, v)
 
     def assert_idle(self, svc, v):
         self.assertEqual(v.cache_batches, 0)
