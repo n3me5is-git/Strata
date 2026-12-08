@@ -240,7 +240,7 @@ struct Q4Engine::Impl {
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     std::unique_ptr<Mixers> mix;
     std::unique_ptr<LoopAdapter> loop;   // opt.loop_passes >= 2
-    bool loop_bypass = false;            // set_loop_bypass: the stock single pass
+    int loop_depth = 1;                 // the active depth; the adapter owns the loaded maximum
     float *loop_anchor = nullptr, *loop_mprev = nullptr;   // [max_tokens, hc*D]: the core's input state, the previous pass's exit state
     strata::kernels::PleTable* ple = nullptr;
     PleHash hash;
@@ -584,6 +584,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (opt.loop_passes >= 2) {   // the owner's Loop: loaded before the mixers so that they know the core range
         I.loop.reset(new LoopAdapter);
         if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return false;
+        I.loop_depth = I.loop->passes();
         opt.loop_core_start = I.loop->core_start();
         opt.loop_core_end = I.loop->core_end();
         if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
@@ -774,7 +775,7 @@ void Q4Engine::destroy() {
     m_ = nullptr;
 }
 
-void Q4Engine::set_loop_bypass(bool b) { p_->loop_bypass = b; }
+void Q4Engine::set_loop_depth(int depth) { p_->loop_depth = depth; }
 bool Q4Engine::loop_loaded() const { return p_->loop != nullptr; }
 
 void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }
@@ -2105,7 +2106,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (embd_fail) { err = "forward: the picture rows upload failed"; return false; }
     capture(-1, "embed", I.x, D);
     sec("embed");
-    const bool loop_run = I.loop != nullptr && !I.loop_bypass;
+    const bool loop_run = I.loop != nullptr && I.loop_depth >= 2;
     int loop_pass = 0;   // the core pass the layer body runs for (0 = stock; the owner's Loop adds LoRAs on the passes >= 1 and on the coda)
     auto run_layer = [&](int il) -> bool {
         const Layer& Ly = m_->layers[il];
@@ -2166,7 +2167,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (il == LA.core_start() - 1) cudaMemcpyAsync(I.loop_anchor, I.h, hb, cudaMemcpyDeviceToDevice, s);
         }
         cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s);
-        for (int p = 1; p < LA.passes(); ++p) {
+        for (int p = 1; p < I.loop_depth; ++p) {
             loop_pass = p;
             I.mix->set_pass(p);
             cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s);
@@ -2281,7 +2282,7 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
 bool Q4Engine::forward_segments(const int* slots, const int* lens, const int* want, int nseg, const int* ids, std::vector<float>* logits, std::string& err) {
     Impl& I = *p_;
     if (I.nslots < 2) { err = "forward_segments: the engine has one slot (--parallel N)"; return false; }
-    if (I.loop && !I.loop_bypass) { err = "forward_segments: not with the Loop"; return false; }
+    if (I.loop && I.loop_depth >= 2) { err = "forward_segments: not with the Loop"; return false; }
     if (I.spec_open) { err = "forward_segments: a speculative window is open"; return false; }
     if (nseg < 1) { err = "forward_segments: no segment"; return false; }
     int N = 0, nl = 0;

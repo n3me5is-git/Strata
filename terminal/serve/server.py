@@ -6464,6 +6464,10 @@ class Service:
         info = getattr(self.engine, "info", None) or {}
         loaded = int(info.get("loop_passes") or 0)
         if loaded >= 2:
+            if str(info.get("loop_dynamic_depth", 0)) == "1":
+                if 1 <= lp <= loaded:
+                    return
+                raise ValueError(f"loop_passes: expected a depth from 1 to {loaded}, got {lp}")
             if lp not in (1, loaded):
                 raise ValueError(
                     f"loop_passes: expected 1 (stock single-pass) or {loaded} (loaded --loop-passes), got {lp}")

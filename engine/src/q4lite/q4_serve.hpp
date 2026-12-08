@@ -22,6 +22,7 @@
 
 #include "q4_dflash2_bw.hpp"
 #include "q4_engine.hpp"
+#include "q4_loop_depth.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
 
@@ -50,6 +51,7 @@ struct ServeCfg {
     int max_ctx = 8192, chunk = 256;
     std::string model_base, tier = "A", extra_info;   // extra_info: more key=value words for the INFO line
     int loop_passes = 0;                              // the owner's Loop: T when it is loaded (INFO loop_passes=T; a request's loop_passes=1 runs the stock single pass), 0 = not loaded
+    bool loop_dynamic_depth = false;
     int layers = 40, vocab = 248320;
     std::vector<int> eos = {248046, 248044};          // <|im_end|>, <|endoftext|> (generation_config.json)
     int vram_ranks = 0, host_ranks = 0;
@@ -209,7 +211,13 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "penalty_present") r.pen_present = static_cast<float>(d);
         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
-        else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
+        else if (key == "loop_passes") {
+            if (val != "1" && val != "2" && val != "3") {
+                err = "loop_passes: expected 1, 2 or 3";
+                return false;
+            }
+            r.loop_passes = val.front() - '0';
+        }
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
@@ -360,18 +368,19 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             df2_run = df2_run_own.get();
         }
     }
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s",
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks,
           df2_dev ? "dflash2" : (cfg.mtp ? "mtp" : "off"),
           cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
-          cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
+          cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "",
+          cfg.loop_dynamic_depth ? " loop_dynamic_depth=1" : "", cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
     LineInput in;
     in.start();
     std::string line;
     bool mm_dirty = false;     // the device M-RoPE table holds a picture request's positions
-    bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
+    int resident_depth = 1;    // KV and recurrent state are valid only at the depth that produced them
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
     std::vector<float> lg;
@@ -393,6 +402,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             continue;
         }
         in.stop.store(false);
+        const int depth = resolve_loop_depth(cfg.loop_passes, cfg.loop_dynamic_depth, q.loop_passes);
+        if (depth == 0) {
+            proto("ERR loop_passes: depth %d unavailable with loaded depth %d",
+                  q.loop_passes, std::max(1, cfg.loop_passes));
+            continue;
+        }
         // ---- pictures: one image=<path> key per <|image_pad|> placeholder (inside <|vision_start|> ... <|vision_end|>); the engine encodes them, expands the run, builds the M-RoPE table.  No prefix reuse, no MTP for such a request.
         const double t_pic0 = now_s();
         MmPrompt mp;
@@ -401,11 +416,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             const int pr = pictures_prepare(E, cfg, q, mp);
             if (pr < 0) continue;
             mm_req = pr > 0;
-        }
-        bool bypass = false;   // the owner's Loop: loop_passes=1 = the stock single pass, loop_passes=T (or none) = the loop
-        if (q.loop_passes != 0) {
-            if (q.loop_passes == 1) bypass = cfg.loop_passes >= 2;
-            else if (q.loop_passes != cfg.loop_passes) { proto("ERR loop_passes: 1 or %d (the loaded --loop), got %d", cfg.loop_passes >= 2 ? cfg.loop_passes : 1, q.loop_passes); continue; }
         }
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); continue; }
@@ -427,7 +437,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         }
         int start = 0;
         if (!mm_req && fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt (never for a picture request)
-        if (start > 0 && bypass != res_bypass) start = 0;
+        if (start > 0 && depth != resident_depth) start = 0;
         if (start == 0) {
             E.reset();
             if (df2_dev) df2_dev->reset(E.stream());
@@ -438,7 +448,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             df2_run->reset_suffix(E.stream());
             df2_run->ingest_suffix_host(q.ids.data(), start, E.stream());
         }
-        if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_bypass = bypass; }
+        E.set_loop_depth(depth);
+        resident_depth = depth;
         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
         tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);

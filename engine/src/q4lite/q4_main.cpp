@@ -79,6 +79,7 @@ struct Opts {
     bool lookup_set = false, rdna23_selftest = false;
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
     int loop_passes = 0;
+    bool loop_dynamic_depth = false;
     // pictures (q4_vision.hpp): --vision Vision.strata; the weights go to the card at the first picture (a picture that does not fit is read by the CPU encoder)
     std::string vision, vision_device = "auto", encode_image;   // --vision FILE, --vision-device auto|gpu|cpu, --encode-image PICTURE --out FILE (SVE1 record, the reader's own output: the gate against strata-vision)
     long long vision_max_pixels = 0;    // --vision-max-pixels N (the default budget is 1024 picture tokens = 1,048,576 pixels)
@@ -244,6 +245,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
+        else if (a == "--loop-dynamic-depth") o.loop_dynamic_depth = true;
         else if (const int ar = ignored_flag_arity(a); ar >= 0) {
             std::string w = a;
             if (ar > 0) { w += " "; w += next(); }
@@ -603,6 +605,16 @@ int main(int argc, char** argv) {
     std::vector<std::unique_ptr<KvElastic>> kv_els;   // --parallel with elastic KV: one KvElastic per extra slot (its own virtual pools)
     if (el_mode && slots_asked > 1) for (int k = 1; k < slots_asked; ++k) { kv_els.emplace_back(new KvElastic); eo.kv_elastic_more.push_back(kv_els.back().get()); }
     if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
+    if (o.loop_dynamic_depth && (!o.serve || o.loop_passes != 3 || o.loop_file.empty())) {
+        std::fprintf(stderr, "--loop-dynamic-depth requires --serve, --loop-passes 3 and --loop-adapter FILE\n");
+        return 2;
+    }
+#ifdef STRATA_USE_HIP
+    if (o.loop_dynamic_depth) {
+        std::fprintf(stderr, "--loop-dynamic-depth is available in the CUDA host\n");
+        return 2;
+    }
+#endif
     if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
         if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
         std::string tier = man.tier;
@@ -824,6 +836,7 @@ int main(int argc, char** argv) {
         ServeCfg sc;
         sc.max_ctx = o.max_ctx;
         sc.loop_passes = eo.loop_passes;
+        sc.loop_dynamic_depth = o.loop_dynamic_depth;
         sc.chunk = o.max_tokens;
         sc.layers = model.cfg.n_layers;
         sc.vocab = V;

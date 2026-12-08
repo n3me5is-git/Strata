@@ -246,6 +246,25 @@ class LoopHttpIntegration(unittest.TestCase):
                 self.assertEqual(code, 400, out)
                 self.assertIn("loop_passes", json.dumps(out))
 
+    def test_dynamic_depth_is_opt_in_for_all_routes(self):
+        routes = (
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}),
+            ("/v1/responses", {"model": "m", "input": "hi", "store": False, "max_output_tokens": 8}),
+            ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}),
+        )
+        for path, body in routes:
+            with self.subTest(path=path):
+                self.engine.info = {"loop_passes": 3}
+                status, _ = self.post(path, {**body, "loop_passes": 2})
+                self.assertEqual(status, 400)
+                self.engine.info = {"loop_passes": 3, "loop_dynamic_depth": 1}
+                for depth in (3, 2, 1, 2):
+                    status, payload = self.post(path, {**body, "loop_passes": depth})
+                    self.assertEqual(status, 200, payload)
+                    self.assertEqual(self.engine.seen_sampling[-1]["loop_passes"], depth)
+                status, _ = self.post(path, {**body, "loop_passes": 4})
+                self.assertEqual(status, 400)
+
     def test_unloaded_adapter_rejects_loop_passes_gt_1_and_allows_1(self):
         self.engine.info = {"loop_passes": 0}
         code, out = self.post(

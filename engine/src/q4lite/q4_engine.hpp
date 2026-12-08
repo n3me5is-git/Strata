@@ -73,8 +73,8 @@ public:
     bool mm_enabled() const;
     bool set_mm_positions(const int32_t* host_tab3, int cells, std::string& err);
     void set_embd_rows(const float* const* rows);
-    // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
-    void set_loop_bypass(bool b);
+    // Select the number of passes for subsequent forwards. Reset the context before changing it.
+    void set_loop_depth(int depth);
     bool loop_loaded() const;
     int pos() const { return pos_; }
     // ---- batch slots (--parallel N = opt.slots): every slot is an independent sequence with its own position, GDN / KV state, PLE context and decode graphs.  Everything above (forward, reset,

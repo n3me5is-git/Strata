@@ -1,0 +1,54 @@
+name: Pascal Q4-lite (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [pascal/loop-depth]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-sm61:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.9.1'
+          method: network
+          sub-packages: '["nvcc", "cudart"]'
+      - name: Check host tests
+        shell: pwsh
+        run: |
+          python engine/tests/test_turbo3_pascal_wire.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip install jinja2 tokenizers
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location terminal
+          python -m unittest -q serve.test_loop_controls
+      - name: Build native Pascal binary
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=amd64
+          if errorlevel 1 exit /b 1
+          cmake -S engine/src/q4lite -B build-pascal -G Ninja -DCMAKE_BUILD_TYPE=Release -DQ4LITE_CUDA_ARCH=61-real -DQ4LITE_VENDORED_ZSTD=ON "-DCMAKE_CUDA_COMPILER=%CUDA_PATH%\bin\nvcc.exe"
+          if errorlevel 1 exit /b 1
+          cmake --build build-pascal --target strata-q4-lite --parallel 2
+          if errorlevel 1 exit /b 1
+          build-pascal\strata-q4-lite.exe --version
+          if errorlevel 1 exit /b 1
+          mkdir package
+          copy build-pascal\strata-q4-lite.exe package\
+          copy "%CUDA_PATH%\bin\cudart64_12.dll" package\
+          if errorlevel 1 exit /b 1
+          copy "%VCToolsRedistDir%x64\Microsoft.VC143.CRT\*.dll" package\
+          if errorlevel 1 exit /b 1
+          copy LICENSE package\
+          copy docs\PASCAL_LOOP_TURBO3.md package\
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-q4-lite-windows-sm61-experimental
+          path: package/
+          if-no-files-found: error

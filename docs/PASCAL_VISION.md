@@ -17,6 +17,9 @@ On Windows, use an existing Qwen4 GGUF profile with a `"vision"` object that nam
 
 ## Native work for Pascal
 
+See [the Pascal experiment branch notes](PASCAL_LOOP_TURBO3.md) for per-request
+loop depths in CUDA Q4-lite and the Turbo3 wire-format test fixture.
+
 | Feature | What v0.2.29 provides | What to ask upstream |
 | --- | --- | --- |
 | Turbo3 KV cache | Strata's native attention path has its own KV formats, including rotated `q4_0` and `k8v4` where supported. The tag has no native Turbo3 KV format. A llama.cpp Turbo3 type cannot be selected through a Strata run config. | Agree on the exact Turbo3 variant and target model family, then add a native layout, quantize/dequantize and attention kernels for `sm_61`, and make cache identity and persistence track the format. Ask for the quality and long-context regression harness and acceptance targets. [Strata KV settings](https://github.com/Niko1221/Strata/blob/v0.2.29/docs/DETAILS.md) · [TurboQuant paper](https://proceedings.iclr.cc/paper_files/paper/2026/hash/5c802ef38ab6e366c2ea06eee554c088-Abstract-Conference.html) |
