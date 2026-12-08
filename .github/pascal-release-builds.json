@@ -1,0 +1,10 @@
+{
+  "gguf": {
+    "commit": "70cbb7bd30c7477c0f7bf1d3b85bf95b0562e13a",
+    "run_id": 48160183184
+  },
+  "q4_lite": {
+    "commit": "f07b730b1cbd28af6f2a31177adc58f3070e8d68",
+    "run_id": 48138687706
+  }
+}

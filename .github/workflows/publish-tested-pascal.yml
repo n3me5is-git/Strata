@@ -1,0 +1,104 @@
+name: Publish tested Windows Pascal bundle
+
+on:
+  push:
+    tags: ['pascal-unified-v*']
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm the tested engine revisions
+        id: provenance
+        shell: pwsh
+        run: |
+          $builds = Get-Content .github/pascal-release-builds.json -Raw | ConvertFrom-Json
+          $runBase = "repos/$env:GITHUB_REPOSITORY/actions/runs"
+          foreach ($kind in @('gguf', 'q4_lite')) {
+              $entry = $builds.$kind
+              $run = gh api "$runBase/$($entry.run_id)" | ConvertFrom-Json
+              if ($LASTEXITCODE -or $run.conclusion -ne 'success' -or $run.head_sha -ne $entry.commit) {
+                  throw "The $kind run does not match the recorded successful build."
+              }
+              git merge-base --is-ancestor $entry.commit HEAD
+              if ($LASTEXITCODE) { throw "The $kind source revision is missing from this tag's history." }
+              "$kind=$($entry.run_id)" >> $env:GITHUB_OUTPUT
+              "$kind-commit=$($entry.commit)" >> $env:GITHUB_OUTPUT
+          }
+          $changes = @(git diff --name-only $builds.gguf.commit HEAD)
+          $unexpected = @($changes | Where-Object { $_ -notmatch '^(docs/|\.github/pascal-release-builds\.json$|\.github/workflows/publish-tested-pascal\.yml$)' })
+          if ($unexpected.Count) { throw "This tag differs from the tested code: $($unexpected -join ', ')" }
+      - uses: actions/download-artifact@v4
+        with:
+          name: strata-gguf-windows-sm61-experimental
+          run-id: ${{ steps.provenance.outputs.gguf }}
+          github-token: ${{ github.token }}
+          path: staging/runtime
+      - uses: actions/download-artifact@v4
+        with:
+          name: strata-q4-lite-windows-sm61-experimental
+          run-id: ${{ steps.provenance.outputs.q4_lite }}
+          github-token: ${{ github.token }}
+          path: native
+      - name: Assemble portable Control and the engine programs
+        shell: pwsh
+        run: |
+          $readerAsset = 'strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda12.tar.gz'
+          gh release download v0.2.29 --repo Niko1221/Strata --pattern $readerAsset --dir upstream
+          if ($LASTEXITCODE) { throw 'Could not download the upstream Pascal vision reader.' }
+          $readerArchive = Join-Path upstream $readerAsset
+          $expected = '7960a610a567d6cc3c3c14e5ca88edac75b2de9f51f4d9be1f95165d7638db8a'
+          if ((Get-FileHash $readerArchive -Algorithm SHA256).Hash -ne $expected) { throw 'Unexpected upstream archive hash.' }
+          $readers = @(tar.exe -tf $readerArchive | Where-Object { $_ -match '(^|/)strata-vision\.exe$' })
+          if ($LASTEXITCODE -or $readers.Count -ne 1) { throw 'The verified upstream archive does not contain one vision reader.' }
+          tar.exe -xf $readerArchive -C upstream $readers[0]
+          if ($LASTEXITCODE) { throw 'Could not extract the vision reader.' }
+          Copy-Item (Join-Path upstream $readers[0]) staging/runtime/strata-vision.exe
+          Copy-Item native/strata-q4-lite.exe staging/runtime/strata-q4-lite.exe
+          python tools/packaging/package_terminal.py --out terminal-build --target windows-x86_64 --no-installer
+          if ($LASTEXITCODE) { throw 'Could not build portable Control.' }
+          $control = @(Get-ChildItem terminal-build -File -Filter '*.zip')
+          if ($control.Count -ne 1) { throw 'Expected one portable Control archive.' }
+          Expand-Archive -LiteralPath $control[0].FullName -DestinationPath staging/control
+          Copy-Item LICENSE staging/LICENSE
+          Copy-Item docs/PASCAL_UNIFIED_WINDOWS.md staging/README.md
+          Copy-Item docs/PASCAL_LOOP_TURBO3.md, docs/PASCAL_VISION.md staging
+          Copy-Item .github/pascal-release-builds.json staging/builds.json
+      - name: Smoke test the assembled package
+        shell: pwsh
+        run: |
+          $runtime = Resolve-Path staging/runtime
+          foreach ($name in @('strata.exe', 'strata-q4-lite.exe', 'strata-vision.exe', 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll', 'vcruntime140.dll', 'msvcp140.dll')) {
+              if (!(Test-Path -LiteralPath (Join-Path $runtime $name))) { throw "Missing $name" }
+          }
+          & (Join-Path $runtime 'strata.exe') --version
+          if ($LASTEXITCODE) { throw 'The packaged GGUF engine did not start.' }
+          $control = @(Get-ChildItem staging/control -File -Filter server.py -Recurse | Where-Object { $_.Directory.Name -eq 'serve' })
+          $python = @(Get-ChildItem staging/control -File -Filter python.exe -Recurse | Where-Object { $_.Directory.Name -eq 'python' })
+          if ($control.Count -ne 1 -or $python.Count -ne 1) { throw 'Could not find the packaged Control server and Python runtime.' }
+          & $python[0].FullName $control[0].FullName --help
+          if ($LASTEXITCODE) { throw 'The packaged Control server did not start.' }
+      - name: Create the release and publish its verified archive
+        shell: pwsh
+        run: |
+          $zip = "strata-$env:GITHUB_REF_NAME-windows-x64-cuda12.zip"
+          tar.exe -a -cf $zip -C staging .
+          if ($LASTEXITCODE) { throw 'Bundle compression failed.' }
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $zip" | Set-Content -Encoding ascii SHA256SUMS.txt
+          gh release create $env:GITHUB_REF_NAME $zip SHA256SUMS.txt --verify-tag --title "Strata Pascal Windows $env:GITHUB_REF_NAME" --latest=false --notes-file docs/PASCAL_UNIFIED_WINDOWS.md
+          if ($LASTEXITCODE) { throw 'GitHub could not publish the tested release.' }
