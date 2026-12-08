@@ -68,7 +68,9 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 #else
     const int fp8 = 0;
 #endif
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    const int format = st.kv_q4 && strata::kernels::kv_turbo3_enabled ? 4 :
+                       st.kv_hybrid ? 3 : qsa_kv_format(st);
+    l = {format + rotated + fp8, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,

@@ -5430,22 +5430,38 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
+    if (o.kv == "turbo3") {
+#if defined(STRATA_EXPERIMENTAL_SM60) && defined(STRATA_WITH_LOOP) && !defined(STRATA_USE_HIP)
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, primary_device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, primary_device) != cudaSuccess ||
+            major != 6 || minor != 1 || !o.serve || o.native_preset.empty() || !split_devs.empty() ||
+            o.kv_resident != 0 || o.batch > 0 || !o.mtp.empty() || !o.draft.empty()) {
+            std::fprintf(stderr, "strata: --kv turbo3 requires a native Qwen4 GGUF server on one sm_61 device, with no draft model, batch mode or streamed KV\n");
+            return 2;
+        }
+        strata::kernels::kv_turbo3_enabled = true;
+#else
+        std::fprintf(stderr, "strata: --kv turbo3 is available in the experimental CUDA Pascal Qwen4 host\n");
+        return 2;
+#endif
+    }
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8") {
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8" && o.kv != "turbo3") {
         std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0 or k8v4\n");
         return 2;
     }
     strata::kernels::kv_set_fp8(o.kv == "fp8");
     strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
 #else
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "turbo3") {
         std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
 #endif
-    strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_q4(o.kv == "q4_0" || o.kv == "turbo3");
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");

@@ -20,6 +20,94 @@ void check(const char* what) {
     }
 }
 
+#if !defined(__HIPCC__)
+__device__ __forceinline__ float turbo3_sign(float f, int lane, bool output) {
+    const uint64_t bits = output
+        ? (lane < 64 ? 0x3f628fdc16acee90ull : 0xbea56562b7a5357aull)
+        : (lane < 64 ? 0x42f85949e46a0359ull : 0x49f250a9a4c63bbbull);
+    return (bits >> (lane & 63)) & 1 ? -f : f;
+}
+
+__global__ void turbo3_rotate_kernel(const float* src, float* dst, bool inverse) {
+    __shared__ float values[kTurbo3Group];
+    const int lane = threadIdx.x;
+    const int64_t offset = (int64_t) blockIdx.x * kTurbo3Group + lane;
+    values[lane] = turbo3_sign(src[offset], lane, inverse);
+    __syncthreads();
+    for (int step = 1; step < kTurbo3Group; step *= 2) {
+        if (lane < kTurbo3Group / 2) {
+            const int a = (lane / step) * (2 * step) + lane % step;
+            const float lo = values[a], hi = values[a + step];
+            values[a] = lo + hi;
+            values[a + step] = lo - hi;
+        }
+        __syncthreads();
+    }
+    dst[offset] = turbo3_sign(values[lane] * 0.08838834764831845f, lane, !inverse);
+}
+
+__device__ float turbo3_sum(float* scratch, float value) {
+    const int lane = threadIdx.x;
+    scratch[lane] = value;
+    __syncthreads();
+    for (int offset = kTurbo3Group / 2; offset; offset /= 2) {
+        if (lane < offset) scratch[lane] += scratch[lane + offset];
+        __syncthreads();
+    }
+    const float total = scratch[0];
+    __syncthreads();
+    return total;
+}
+
+__device__ void turbo3_store_group(uint8_t* pool, int64_t row, int half,
+                                   const uint8_t* low, const uint8_t* high, uint16_t scale) {
+    if (!pool) return;
+    const int lane = threadIdx.x;
+    auto* out = reinterpret_cast<Turbo3Block*>(pool + row * kTurbo3HeadBytes) + half * 4;
+    if (lane < 4) out[lane].scale = scale;
+    if (lane < 32) out[lane / 8].low[lane % 8] = low[lane];
+    if (lane < 16) out[lane / 4].high[lane % 4] = high[lane];
+}
+
+__global__ void turbo3_append_kernel(uint8_t* k, uint8_t* v, const int32_t* page_table,
+                                    const int32_t* steps, int step_stride, int64_t pos0,
+                                    const float* K, const float* V, int heads, int page_size,
+                                    KvHostPools host, KvHostPools stage) {
+    __shared__ float reduction[kTurbo3Group];
+    __shared__ uint8_t code[kTurbo3Group], lo[32], hi[16];
+    const int t = blockIdx.x / 2, half = blockIdx.x % 2, head = blockIdx.y, lane = threadIdx.x;
+    const bool value = blockIdx.z != 0;
+    const int64_t pos = steps ? steps[(int64_t)t * step_stride + kStepPos] : pos0 + t;
+    if (pos < 0) return;
+    const int page = page_table[pos / page_size];
+    const int64_t local = pos % page_size;
+    const int64_t physical = ((int64_t) page * heads + head) * page_size + local;
+    const int64_t logical = (pos / page_size * heads + head) * page_size + local;
+    const float x = (value ? V : K)[((int64_t)t * heads + head) * 256 + half * kTurbo3Group + lane];
+    const float norm = sqrtf(turbo3_sum(reduction, x * x));
+    const float r = norm > 1e-10f ? x / norm : 0.f;
+    const int ix = (r >= -0.154259f) + (r >= -0.091775f) + (r >= -0.043589f) + (r >= 0.f) +
+                   (r >= 0.043589f) + (r >= 0.091775f) + (r >= 0.154259f);
+    code[lane] = static_cast<uint8_t>(ix);
+    const float centroid = turbo3_code_value(ix);
+    const uint16_t scale = __half_as_ushort(__float2half_rn(norm / sqrtf(turbo3_sum(reduction, centroid * centroid))));
+    if (lane < 32) {
+        uint8_t packed = 0;
+        for (int j = 0; j < 4; ++j) packed |= (code[4 * lane + j] & 3) << (2 * j);
+        lo[lane] = packed;
+    }
+    if (lane < 16) {
+        uint8_t packed = 0;
+        for (int j = 0; j < 8; ++j) packed |= (code[8 * lane + j] >> 2) << j;
+        hi[lane] = packed;
+    }
+    __syncthreads();
+    if (page >= 0) turbo3_store_group(value ? v : k, physical, half, lo, hi, scale);
+    turbo3_store_group(value ? host.v_q4 : host.k_q4, logical, half, lo, hi, scale);
+    turbo3_store_group(value ? stage.v_q4 : stage.k_q4, logical, half, lo, hi, scale);
+}
+#endif
+
 // Fast Walsh-Hadamard Transform for N = 256: one warp per row, 8 values per lane in registers.
 // Orthonormal (scale 1/sqrt(256) = 1/16), so it is its own inverse.
 __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n_rows, float scale) {
@@ -141,7 +229,7 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
 __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+                                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch, bool turbo3) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int blocks_per_head = head_dim / QK4_0;                        // 8
     const int bytes_per_head = blocks_per_head * sizeof(block_q4_0);    // 144
@@ -159,6 +247,13 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
     const int cell = ids[id];
     const long long page = (long long) table[cell / page_size];
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+    const int dim = b * QK4_0 + t;
+    const long long dst_offset = ((id * kv_heads + h) * head_dim) + dim;
+    if (turbo3) {
+        k_scratch[dst_offset] = f16_from_f32(turbo3_load(k_q4 + row * kTurbo3HeadBytes, dim));
+        v_scratch[dst_offset] = f16_from_f32(turbo3_load(v_q4 + row * kTurbo3HeadBytes, dim));
+        return;
+    }
 
     const block_q4_0* k_blk = reinterpret_cast<const block_q4_0*>(k_q4 + row * bytes_per_head) + b;
     const block_q4_0* v_blk = reinterpret_cast<const block_q4_0*>(v_q4 + row * bytes_per_head) + b;
@@ -169,7 +264,6 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
     const uint8_t v_byte = v_blk->qs[j];
     const int kq = (t < 16) ? ((k_byte & 0x0F) - 8) : ((k_byte >> 4) - 8);
     const int vq = (t < 16) ? ((v_byte & 0x0F) - 8) : ((v_byte >> 4) - 8);
-    const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
     k_scratch[dst_offset] = f16_from_f32((float) kq * kd);
     v_scratch[dst_offset] = f16_from_f32((float) vq * vd);
 }
@@ -185,6 +279,12 @@ void need_256(const QsaShapes& s, const char* what) {
 
 void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     if (n_rows <= 0) return;
+#if !defined(__HIPCC__)
+    if (kv_turbo3_enabled) {
+        turbo3_rotate_kernel<<<(unsigned) (2 * n_rows), kTurbo3Group, 0, (cudaStream_t) stream>>>(src, dst, false);
+        return check("Turbo3 rotation");
+    }
+#endif
     const int rows_per_block = 4;
     const int64_t num_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
     fwht256_kernel<<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
@@ -192,12 +292,28 @@ void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     check("fwht256 launch");
 }
 
+#if !defined(__HIPCC__)
+void turbo3_unrotate_cuda(float* data, int64_t n_rows, void* stream) {
+    if (n_rows <= 0) return;
+    turbo3_rotate_kernel<<<(unsigned) (2 * n_rows), kTurbo3Group, 0, (cudaStream_t) stream>>>(data, data, true);
+    check("Turbo3 inverse rotation");
+}
+#endif
+
 void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
                         int step_stride, int n_steps, const float* kcur, const float* vcur, const QsaShapes& s,
                         void* stream, const KvHostPools* host) {
     if (n_steps <= 0) return;
     need_256(s, "kv_append_q4");
     const int planes = (v_q4 == nullptr || (v_q4 == k_q4 && vcur == kcur)) ? 1 : 2;
+#if !defined(__HIPCC__)
+    if (kv_turbo3_enabled) {
+        const dim3 grid(2 * n_steps, (unsigned) s.n_head_kv, planes);
+        turbo3_append_kernel<<<grid, kTurbo3Group, 0, (cudaStream_t) stream>>>(k_q4, v_q4, page_table, step,
+            step_stride, 0, kcur, vcur, (int) s.n_head_kv, (int) s.page_size, host ? *host : KvHostPools{}, {});
+        return check("Turbo3 append steps");
+    }
+#endif
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (n_steps * planes));
     kv_append_q4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
         k_q4, v_q4, page_table, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
@@ -218,6 +334,14 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
     const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0));
     cudaStream_t cs = (cudaStream_t) stream;
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
+#if !defined(__HIPCC__)
+    if (kv_turbo3_enabled) {
+        const dim3 groups((unsigned) (2 * T), (unsigned) s.n_head_kv, 2);
+        turbo3_append_kernel<<<groups, kTurbo3Group, 0, cs>>>(k_q4, v_q4, page_table, nullptr, 0, pos0, K, V,
+            (int) s.n_head_kv, (int) s.page_size, h, st);
+        return check("Turbo3 append batch");
+    }
+#endif
     for (int is_v = 0; is_v < 2; ++is_v)
         kv_append_q4_batch_kernel<<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
                                                        (int) s.head_dim, (int) s.page_size, is_v, h, st);
@@ -234,7 +358,7 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
     const unsigned num_blocks = (unsigned) ((total_blocks + rows_per_block - 1) / rows_per_block);
     kv_gather_q4_kernel<<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
         k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
-        v_scratch);
+        v_scratch, kv_turbo3_enabled);
     check("kv_gather_q4 launch");
 }
 

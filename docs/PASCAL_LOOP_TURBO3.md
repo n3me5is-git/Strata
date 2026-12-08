@@ -32,14 +32,16 @@ existing loop-depth behavior.
 
 ## Turbo3 cache
 
-`engine/tests/test_turbo3_pascal_wire.py` records the Prism Pascal wire
-layout and provides a host encoder and decoder for cross-checking CUDA code.
+`--kv turbo3` is the opt-in for the Qwen4 GGUF CUDA experiment on one
+`sm_61` device. It uses resident QSA KV, with batching and draft models
+disabled. The device writer and sparse attention use the three-bit layout.
+The host encoder and decoder in `engine/tests/test_turbo3_pascal_wire.py`
+provide test vectors against the Prism Pascal layout.
 The layout uses four 14-byte blocks per 128 coefficients. Each block contains
 32 three-bit codes and an FP16 norm. Compared with Q4_0, that is 22.2% fewer
 bytes for the quantized K/V rows alone.
 
-Runtime integration needs the KV append and read paths, the rotated query and
-inverse-rotated value output, sparse and dense attention, and the same format
-through prefix reuse, checkpoints and paging. The fixture does not enable a
-new runtime KV option. Compare Qwen4 at the same context and expert residency
-before assigning a speed or quality benefit.
+The prompt and decode paths use the SIMT sparse attention kernel for this
+format. The expected memory reduction applies to the QSA K/V rows. Compare
+Qwen4 at the same context and expert residency before assigning a speed or
+quality benefit.

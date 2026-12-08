@@ -13,6 +13,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/turbo3.hpp"
 
 #include <cstdint>
 
@@ -30,7 +31,9 @@ struct block_q4_0 {
 static_assert(sizeof(block_q4_0) == 18, "block_q4_0 must be 18 bytes");
 
 /// Bytes per cell and KV head: 8 blocks of 32 for head_dim 256 -> 144.
-inline uint64_t kv_q4_bytes_per_head(int head_dim) { return (uint64_t) (head_dim / QK4_0) * sizeof(block_q4_0); }
+inline uint64_t kv_q4_bytes_per_head(int head_dim) {
+    return (uint64_t) (head_dim / QK4_0) * (kv_turbo3_enabled ? sizeof(Turbo3Block) : sizeof(block_q4_0));
+}
 
 /// Bytes per cell (one token, one layer): K and V of every KV head.
 inline uint64_t kv_q4_bytes_per_cell(const QsaShapes& s) {
@@ -40,6 +43,13 @@ inline uint64_t kv_q4_bytes_per_cell(const QsaShapes& s) {
 /// Orthonormal Fast Walsh-Hadamard Transform of rows of 256 floats (scale 1/16): its own inverse.
 void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream);
 inline void fwht256_inplace_cuda(float* data, int64_t n_rows, void* stream) { fwht256_cuda(data, data, n_rows, stream); }
+void turbo3_unrotate_cuda(float* data, int64_t n_rows, void* stream);
+inline void kv_unrotate_cuda(float* data, int64_t n_rows, void* stream) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (kv_turbo3_enabled) return turbo3_unrotate_cuda(data, n_rows, stream);
+#endif
+    fwht256_inplace_cuda(data, n_rows, stream);
+}
 
 /// Append the (already rotated) cell at step[kStepPos]. With a host copy (KV streaming) it is written there too,
 /// and to VRAM only if its block is resident.
