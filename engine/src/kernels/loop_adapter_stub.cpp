@@ -27,7 +27,7 @@ int64_t loop_extra_gdn_slots(int64_t, int64_t, int64_t) { return 0; }
 
 int64_t loop_extra_qsa_slots(int64_t, int64_t, int64_t) { return 0; }
 
-std::vector<LoopStep> build_loop_schedule(int64_t, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi, bool) {
+std::vector<LoopStep> build_loop_schedule(int64_t, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi, bool, int) {
     const int64_t I = qsa_interval > 0 ? qsa_interval : 4;
     std::vector<LoopStep> out;
     out.reserve((size_t) (layer_hi > layer_lo ? layer_hi - layer_lo : 0));

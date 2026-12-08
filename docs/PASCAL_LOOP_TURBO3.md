@@ -18,8 +18,17 @@ and adapter loaded and resets the KV and GDN prefix state. Requests at the
 same depth can reuse a matching prefix. Memory is reserved for the highest
 loaded depth. Images use depth 1, with the existing Q4-lite image constraints.
 
-This option applies to the CUDA Q4-lite host. The GGUF host and other Q4-lite
-backends keep their existing loop-depth behavior.
+For Qwen4 GGUF, use the CUDA `strata` engine and the normal Qwen4 pack,
+trunk and PLE arguments. Set the same two config keys. Optional
+`"qwen4_loop_max_passes": 2` reserves only up to depth 2. A raw launch also
+accepts `--loop-adapter LOOP.safetensors --loop-passes 3 --loop-dynamic-depth`.
+The GGUF experiment uses the Qwen4 dual-coda adapter on one GPU with no
+batch mode or draft model. Changing between depths 2 and 3 recaptures the
+decode and commit graphs. Cache identity includes the depth. Where enabled,
+the HTTP model entry advertises `reasoning_efforts`. A regular effort
+selects depth 1 and its `-looped` counterpart selects depth 2. The raw
+`loop_passes` override can still select depth 3. Other backends keep their
+existing loop-depth behavior.
 
 ## Turbo3 cache
 

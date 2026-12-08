@@ -1672,11 +1672,24 @@ void Verifier::select_loop_bypass(bool bypass) {
 bool Verifier::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) {
     const auto& la = strata::kernels::loop_adapter();
     const bool want_bypass = la.loaded() && passes == 1;
+    if (la.dual_coda && la.num_passes == 3 && passes != loop_active_passes_) {
+        const int previous = loop_active_passes_ == 0 ? la.num_passes : loop_active_passes_;
+        if (passes == 2 || previous == 2) {
+            const OnDevice on(device_);
+            int dropped = 0;
+            if (!wait_commit(err) || !drop_window_graphs(dropped, err)) return false;
+            // Commit graphs also embed the set of recurrent steps for the active depth.
+            if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+            if (bypass_commit_exec_) cudaGraphExecDestroy(bypass_commit_exec_);
+            commit_exec_ = bypass_commit_exec_ = nullptr;
+        }
+    }
     if (want_bypass != bypass_loaded_) {
         if (!wait_commit(err)) return false;
         select_loop_bypass(want_bypass);
     }
     loop_req_set_ = true;
+    loop_active_passes_ = passes;
     loop_cd_omega_ = cd_omega;
     loop_cd_thinking_ = cd_thinking;
     loop_cd_in_thinking_ = in_thinking;
@@ -1960,7 +1973,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
 #ifdef STRATA_WITH_LOOP
     // execution schedule (0..n_layers-1 when loop adapter is off or bypassed; expands core passes when on)
-    const auto loop_plan = cyc ? cvis->steps : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_);
+    const auto loop_plan = cyc ? cvis->steps : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_, loop_active_passes_);
 #else
     // per-layer state indices (GDN and QSA layers are numbered separately)
     std::vector<int64_t> gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1);
@@ -3829,9 +3842,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // LoopCD-Hidden on this step's rows (the core's last layer on the last pass): a tap here takes the corrected rows
         // after it, as the prompt path does. Always captured when loop_on so per-token thinking gating and per-request
         // loop_cd_omega changes work without recapturing CUDA graphs (omega == 0.0f is an immediate bit-exact no-op).
-        const bool cd_here = loop_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1;
+        const int passes = loop_active_passes_ > 1 ? loop_active_passes_ : loop_adapter().num_passes;
+        const bool cd_here = loop_on && stp.save_mprev_after && pass == passes - 1;
         const bool tap_here = tap_on_ && !tap_block_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
-                              loop_tap_pass(stp, loop_adapter(), bypass_loaded_);
+                              loop_tap_pass(stp, loop_adapter(), bypass_loaded_, loop_active_passes_);
         auto tap_materialized = [&] {   // the mean of the streams of rows already written (no pending FFN write)
             const int64_t nt = (int64_t) tap_layers_.size();
 #if defined(STRATA_HAVE_DFLASH2)
@@ -4474,7 +4488,7 @@ bool Verifier::capture_commit(std::string& err) {
 #ifdef STRATA_WITH_LOOP
         const auto commit_plan = (cyclic() && !bypass_loaded_)
                                      ? cyc_owner_steps()
-                                     : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_);
+                                     : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_, loop_active_passes_);
         for (size_t sidx = 0; sidx < commit_plan.size() && ok; ++sidx) {
             const LoopStep& stp = commit_plan[sidx];
             const int64_t l = stp.layer;
@@ -5098,7 +5112,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #ifdef STRATA_WITH_LOOP
     const auto run_plan = cvis != nullptr ? cvis->steps
                                           : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_,
-                                                                                 bypass_loaded_);
+                                                                                 bypass_loaded_, loop_active_passes_);
     const int64_t steps = (int64_t) run_plan.size() * G;
 #else
     const int64_t steps = (le_ - lb_) * G;

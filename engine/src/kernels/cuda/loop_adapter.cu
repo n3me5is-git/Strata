@@ -1275,7 +1275,7 @@ int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_int
 }
 
 std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi,
-                                          bool bypass) {
+                                          bool bypass, int active_passes) {
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
     if (layer_hi < 0 || layer_hi > n_layers) layer_hi = n_layers;
     if (layer_lo < 0) layer_lo = 0;
@@ -1322,7 +1322,8 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
     }
     // Extra passes p = 1..T-1 over [core_start, core_end)
     if (layer_lo <= la.core_start && layer_hi >= la.core_end) {
-        for (int p = 1; p < la.num_passes; ++p) {
+        const int passes = active_passes > 1 ? std::min(active_passes, la.num_passes) : la.num_passes;
+        for (int p = 1; p < passes; ++p) {
             for (int i = 0; i < la.core_len(); ++i) {
                 const int64_t l = la.core_start + i;
                 LoopStep s;

@@ -739,6 +739,7 @@ private:
     void select_loop_bypass(bool bypass);
     // Per-request LoopCD-Hidden state (read via mapped staging h_cd_omega_/m_cd_omega_ inside captured graphs)
     bool loop_req_set_ = false;
+    int loop_active_passes_ = 0;
     float loop_cd_omega_ = 0.0f;
     bool loop_cd_thinking_ = false;
     bool loop_cd_in_thinking_ = false;

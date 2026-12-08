@@ -207,8 +207,7 @@ def split_config(cfg: dict) -> dict:
 def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: bool = True) -> list:
     """The flags to add to the generic start's arguments, and the arguments `base_args` without a picture reader the engine cannot use: returns the full list.  The sidecar (Auto and On
     pass it; Off or no key: nothing) and the Loop file (only when its key is there) go in as qwen4_family says; pictures stay only on an engine that reads them."""
-    if cfg.get("qwen4_loop_dynamic_depth") is True:
-        raise ValueError("qwen4_loop_dynamic_depth is supported by the native CUDA Q4-lite host")
+    dynamic_depth = cfg.get("qwen4_loop_dynamic_depth") is True
     from strata_control import qwen4_family
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
@@ -256,7 +255,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.STRATA_COMING_NOTE}", flush=True)
         mtp = None
     loop_file = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
-    if qwen4_family.loop_drops_mtp(build, be, loop_file and Path(str(loop_file)).is_file() and loop_file):       # the GGUF build's Loop is on: no --mtp (Q4-LOOP has not run the drafter with the Loop on this engine yet)
+    if dynamic_depth and (not on_strata or be != "cuda" or "--native" not in args or
+                          not loop_file or not Path(str(loop_file)).is_file()):
+        raise ValueError("qwen4_loop_dynamic_depth requires one CUDA GGUF engine and a local qwen4_loop adapter")
+    if dynamic_depth or qwen4_family.loop_drops_mtp(build, be, loop_file and Path(str(loop_file)).is_file() and loop_file):
         had = "--mtp" in args or bool(mtp) or df2_active
         if df2_active:
             from strata_control import drafting
@@ -281,7 +283,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                                                  mac_gguf=bool(gguf) and be == "metal")
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
-    if not qwen4_family.loop_ready(build, backend):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
+    if not dynamic_depth and not qwen4_family.loop_ready(build, backend):
         if loop or any(f in args for f in qwen4_family.ALL_LOOP_FLAGS):
             args = _without(args, qwen4_family.ALL_LOOP_FLAGS)
             if announce:
@@ -301,6 +303,15 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 args += pair
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
+    if dynamic_depth:
+        depth = cfg.get("qwen4_loop_max_passes", 3)
+        if type(depth) is not int or depth not in (2, 3):
+            raise ValueError("qwen4_loop_max_passes must be 2 or 3")
+        flags = (*qwen4_family.ALL_LOOP_FLAGS, "--loop-dynamic-depth")
+        args = _without(args, flags) + [
+            "--loop-adapter", str(loop_file), "--loop-passes", str(depth),
+            "--loop-coda", "universal", "--loop-dynamic-depth",
+        ]
     return with_windows_vram_rule(cfg, args, announce=announce)
 
 

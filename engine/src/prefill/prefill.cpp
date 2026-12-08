@@ -4624,6 +4624,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
 #ifdef STRATA_WITH_LOOP
     const auto& la_pf = strata::kernels::loop_adapter();
+    const int active_passes = loop_active_passes_ > 1 ? loop_active_passes_ : la_pf.num_passes;
     const bool loop_on = la_pf.loaded() && !loop_bypass_;
     const float eff_cd_omega = loop_on ? (loop_req_set_ ? loop_cd_omega_ : la_pf.cd_omega) : 0.0f;
     const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la_pf.cd_thinking;
@@ -4881,7 +4882,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         const auto loop_plan =
             cyc_vis_ != nullptr ? cyc_vis_->steps
-                                : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, loop_bypass_);
+                                : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, loop_bypass_, active_passes);
 #endif
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
@@ -5526,7 +5527,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_HAVE_DFLASH2)
 #ifdef STRATA_WITH_LOOP
                 if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0 &&
-                    strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_))
+                    strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_, active_passes))
                     need_mixed_f32 = true;
 #else
                 if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)
@@ -5606,7 +5607,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_HAVE_DFLASH2)
 #ifdef STRATA_WITH_LOOP
                 if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0 &&
-                    strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_))
+                    strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_, active_passes))
 #else
                 if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)
 #endif
@@ -8492,7 +8493,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (pass == 0 && eff_cd_omega != 0.0f) {
                             cudaMemcpyAsync(m.R_m0, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                         }
-                        if (pass == la_pf.num_passes - 1 && eff_cd_omega != 0.0f) {
+                        if (pass == active_passes - 1 && eff_cd_omega != 0.0f) {
                             strata::kernels::loop_cd_hidden_per_tok(m.R, m.R_m0, m.R, m.cd_omega, (int) T, m.cs);
                         }
                         cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
@@ -8502,7 +8503,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_HAVE_DFLASH2)
 #ifdef STRATA_WITH_LOOP
                 if (half == 1 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0 &&   // DFlash2: this layer's completed output, mean of the streams
-                    strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_))   // (a looped core: its final pass)
+                    strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_, active_passes))   // (a looped core: its final pass)
 #else
                 if (half == 1 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
 #endif
@@ -10456,6 +10457,7 @@ void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, boo
     auto apply = [&](Prefill* p) {
         if (p == nullptr) return;
         p->loop_req_set_ = true;
+        p->loop_active_passes_ = passes;
         p->loop_bypass_ = bypass;
         p->loop_cd_omega_ = cd_omega;
         p->loop_cd_thinking_ = cd_thinking;

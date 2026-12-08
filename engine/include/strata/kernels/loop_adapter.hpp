@@ -228,7 +228,7 @@ int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_int
 /// When unloaded or `bypass == true` (per-request `loop_passes=1`), returns `[layer_lo, ..., layer_hi - 1]` with
 /// `pass = 0` and standard state ordinals.
 std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi,
-                                          bool bypass = false);
+                                          bool bypass = false, int active_passes = 0);
 
 /// One visit of a cyclic layer split: a run of consecutive steps of the whole model's looped order that one physical
 /// stage executes before the residual moves to another stage.  The global order is [0, core_end) on pass 0, then
@@ -256,10 +256,10 @@ bool loop_split_cyclic(const std::vector<int64_t>& stage_begin);
 std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interval, const std::vector<int64_t>& stage_begin);
 
 /// Does a step's output feed a DFlash2 tap?  Outside the core only pass 0 runs; inside it the last pass is final.
-inline bool loop_tap_pass(const LoopStep& s, const LoopAdapter& la, bool bypass = false) {
+inline bool loop_tap_pass(const LoopStep& s, const LoopAdapter& la, bool bypass = false, int active_passes = 0) {
     if (!la.loaded() || bypass) return true;
     const bool core = s.layer >= la.core_start && s.layer < la.core_end;
-    return core ? s.pass == la.num_passes - 1 : s.pass == 0;
+    return core ? s.pass == (active_passes > 1 ? active_passes : la.num_passes) - 1 : s.pass == 0;
 }
 
 /// Anchor-grounded 4-stream HCWorkspaceEntry for `pass_idx = pass - 1` (`0 .. T-2`).

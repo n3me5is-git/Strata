@@ -454,8 +454,21 @@ class StrataServe(unittest.TestCase):
             self.assertIn("--loop-dynamic-depth", args)
             with self.assertRaisesRegex(ValueError, "requires a CUDA Q4-lite build"):
                 K.strata_engine_args({**cfg, F.LOOP_CONFIG_KEY: None}, None, announce=False)
-            with self.assertRaisesRegex(ValueError, "native CUDA Q4-lite host"):
+            with self.assertRaisesRegex(ValueError, "one CUDA GGUF engine"):
                 K.extra_args(cfg, [], announce=False)
+
+    def test_dynamic_gguf_loop_uses_adapter_and_clears_drafting(self):
+        with tempfile.TemporaryDirectory() as d:
+            loop = Path(d) / F.LOOP_FILE
+            loop.write_bytes(b"x")
+            cfg = {"model_name": "qwen4-35b-a3b-unsloth-ud-iq2_xxs", "backend": "cuda",
+                   F.LOOP_CONFIG_KEY: str(loop), "qwen4_loop_dynamic_depth": True}
+            args = K.extra_args(cfg, ["--native", "trunk40.gguf", "--mtp", "draft"], announce=False)
+            self.assertEqual(args[args.index("--loop-passes") + 1], "3")
+            self.assertEqual(args[args.index("--loop-coda") + 1], "universal")
+            self.assertEqual(args[args.index("--loop-adapter") + 1], str(loop))
+            self.assertIn("--loop-dynamic-depth", args)
+            self.assertNotIn("--mtp", args)
 
     def test_the_users_own_options_are_kept_when_the_engine_takes_them(self):
         cfg = {**self.CFG, "user_args": ["--chunk", "512"]}

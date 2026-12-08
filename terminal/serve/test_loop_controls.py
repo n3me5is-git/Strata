@@ -265,6 +265,25 @@ class LoopHttpIntegration(unittest.TestCase):
                 status, _ = self.post(path, {**body, "loop_passes": 4})
                 self.assertEqual(status, 400)
 
+    def test_looped_reasoning_levels_map_to_depth_for_chat_and_responses(self):
+        self.engine.info = {"loop_passes": 3, "loop_dynamic_depth": 1}
+        chat = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
+        response = {"model": "m", "input": "hi", "store": False, "max_output_tokens": 8}
+        status, _ = self.post("/v1/chat/completions", {**chat, "reasoning_effort": "high-looped"})
+        self.assertEqual(status, 400)
+        self.svc.loop_reasoning = True
+        self.assertIn("high-looped", self.svc.loop_reasoning_levels())
+        for value, depth in (("high", 1), ("high-looped", 2)):
+            for path, data in (
+                ("/v1/chat/completions", {**chat, "reasoning_effort": value}),
+                ("/v1/responses", {**response, "reasoning": {"effort": value}}),
+            ):
+                status, payload = self.post(path, data)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(self.engine.seen_sampling[-1]["loop_passes"], depth)
+        status, _ = self.post("/v1/chat/completions", {**chat, "reasoning_effort": "high-looped", "loop_passes": 1})
+        self.assertEqual(status, 400)
+
     def test_unloaded_adapter_rejects_loop_passes_gt_1_and_allows_1(self):
         self.engine.info = {"loop_passes": 0}
         code, out = self.post(

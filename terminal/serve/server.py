@@ -4633,6 +4633,7 @@ class Service:
         # automatically route non-thinking requests (enable_thinking=false) to stock single-pass (loop_passes=1)
         # unless the request explicitly sets loop_passes.
         self.loop_direct_t1 = False
+        self.loop_reasoning = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
@@ -6453,6 +6454,37 @@ class Service:
                 gate.release(getattr(cancel, "_strata_key", None))
             if ka is not None:
                 ka.release()
+
+    def loop_reasoning_levels(self) -> list[str]:
+        if not self.loop_reasoning:
+            return []
+        levels = ["off", "low", "medium", "high", "xhigh"]
+        return levels + [f"{level}-looped" for level in levels]
+
+    def with_loop_reasoning(self, req: dict, container: str | None = None) -> dict:
+        """Normalize an opt-in effort to a template level and an explicit engine depth."""
+        key = "effort" if container else "reasoning_effort"
+        section = req.get(container) if container else req
+        value = section.get(key) if isinstance(section, dict) else None
+        if not isinstance(value, str):
+            return req
+        value = value.strip().lower()
+        effort, suffix, _ = value.partition("-looped")
+        if value not in self.loop_reasoning_levels():
+            if suffix:
+                raise ValueError("reasoning_effort: this profile does not expose that looped level")
+            return req
+        if req.get("loop_passes") is not None and not suffix:
+            return req
+        depth = 2 if suffix else 1
+        if suffix and req.get("loop_passes") not in (None, depth):
+            raise ValueError("loop_passes: a looped reasoning level requires depth 2")
+        result = {**req, "loop_passes": depth}
+        if container:
+            result[container] = {**section, key: effort}
+        else:
+            result[key] = effort
+        return result
 
     def validate_loop_request(self, req: dict) -> None:
         """Check per-request ``loop_passes`` against the loaded engine's ``INFO loop_passes`` before sending a request."""
@@ -8330,6 +8362,8 @@ def make_handler(svc: Service):
                         loaded = True
                     if svc.aliases:                       # #297: the aliases, and each one listed under its own id
                         model["aliases"] = list(svc.aliases)
+                    if levels := svc.loop_reasoning_levels():
+                        model["reasoning_efforts"] = levels
                     data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
                     data = data if loaded else []
                     if svc.images is not None:            # the image model: POST /v1/images/generations
@@ -8890,7 +8924,7 @@ def make_handler(svc: Service):
                              "timings": timings})
 
         def _openai(self, req):
-            req = svc.with_shared(req, "openai")
+            req = svc.with_loop_reasoning(svc.with_shared(req, "openai"))
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
@@ -9153,6 +9187,10 @@ def make_handler(svc: Service):
                 pass
 
         def _responses_prepare(self, req, cancel=None):
+            try:
+                req = svc.with_loop_reasoning(req, "reasoning")
+            except ValueError as e:
+                raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
@@ -9236,7 +9274,7 @@ def make_handler(svc: Service):
 
         def _anthropic(self, req):
             svc.load()
-            req = svc.with_shared(req, "anthropic")
+            req = svc.with_loop_reasoning(svc.with_shared(req, "anthropic"), "output_config")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
@@ -10458,6 +10496,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if cfg_direct_t1 is not None and not isinstance(cfg_direct_t1, bool):
         raise SystemExit(f'[strata] config "loop_direct_t1" must be true or false, not {cfg_direct_t1!r}')
     svc.loop_direct_t1 = bool(a.loop_direct_t1 or cfg_direct_t1 is True or qwen4_kind.loop_direct_default(cfg))
+    svc.loop_reasoning = cfg.get("qwen4_loop_dynamic_depth") is True
     if svc.loop_direct_t1 and int((getattr(engine, "info", None) or {}).get("loop_passes") or 0) >= 2:
         print("[strata] loop_direct_t1: non-thinking requests (enable_thinking=false) run stock single-pass "
               "(loop_passes=1) unless overridden", flush=True)

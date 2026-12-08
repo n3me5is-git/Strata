@@ -1242,6 +1242,7 @@ struct Options {
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
+    bool loop_dynamic_depth = false;       ///< expose intermediate depths for the CUDA dual-coda adapter
     std::string loop_coda = "universal";   ///< --loop-coda universal|compact: the dual-coda file's coda LoRA set (compact for the Compact tier)
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
     bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
@@ -1432,6 +1433,7 @@ void usage() {
                  "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
                  "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8; 2..3 for the Qwen4 dual-coda file)\n"
                  "  --loop-coda SET      Qwen4-35B-A3B-Loop.safetensors only: universal (Ultra / Balanced / GGUF, default) or compact (the Compact tier)\n"
+                 "  --loop-dynamic-depth allow each request to select any loaded dual-coda depth on one CUDA device\n"
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --loop-cd-thinking   opt-in: gate LoopCD-Hidden to active <think>...</think> spans only\n"
                  "  --loop-cd-think-ids START END  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
@@ -4422,6 +4424,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_WITH_LOOP
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
         else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
+        else if (a == "--loop-dynamic-depth") o.loop_dynamic_depth = true;
         else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--loop-cd-thinking") o.loop_cd_thinking = true;
@@ -6313,6 +6316,18 @@ int main(int argc, char** argv) {
     // Dynamic drafter VRAM reserve: Q2_0 S2 stays at kDrafterMib (1000 MiB); larger native packs (e.g. Q4_0 / IQ4_NL:
     // ~1675 MiB) scale up by their extra expert bytes so layer-split sizing keeps accurate VRAM headroom.
 #ifdef STRATA_WITH_LOOP
+    if (o.loop_dynamic_depth &&
+        (!o.serve || o.loop_adapter.empty() || !split_devs.empty() || o.batch > 0 ||
+         !o.mtp.empty() || !o.draft.empty())) {
+        std::fprintf(stderr, "strata: --loop-dynamic-depth requires --serve, one device and a Loop adapter, with no draft model or batch mode\n");
+        return 2;
+    }
+#ifdef STRATA_USE_HIP
+    if (o.loop_dynamic_depth) {
+        std::fprintf(stderr, "strata: --loop-dynamic-depth is available in the CUDA host\n");
+        return 2;
+    }
+#endif
     if (!o.loop_adapter.empty()) {
         if (o.batch > 0) {
             std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
@@ -6325,6 +6340,10 @@ int main(int argc, char** argv) {
                                                 loop_sum, loop_err, o.loop_cd_thinking, o.loop_cd_think_start,
                                                 o.loop_cd_think_end)) {
             std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
+            return 2;
+        }
+        if (o.loop_dynamic_depth && !strata::kernels::loop_adapter().dual_coda) {
+            std::fprintf(stderr, "strata: --loop-dynamic-depth requires a dual-coda adapter\n");
             return 2;
         }
         std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
@@ -17179,6 +17198,7 @@ int main(int argc, char** argv) {
                 std::snprintf(lbuf, sizeof lbuf, " loop_passes=%d loop_cd_omega=%g loop_cd_thinking=%d",
                               lad.num_passes, (double) lad.cd_omega, lad.cd_thinking ? 1 : 0);
                 loop_info_s = lbuf;
+                if (o.loop_dynamic_depth) loop_info_s += " loop_dynamic_depth=1";
             }
 #endif
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
@@ -20345,7 +20365,11 @@ int main(int argc, char** argv) {
                                     req_loop_passes);
                         continue;
                     }
-                } else if (req_loop_passes != 1 && req_loop_passes != req_la.num_passes) {
+                } else if (o.loop_dynamic_depth && (req_loop_passes < 1 || req_loop_passes > req_la.num_passes)) {
+                    std::printf("ERR loop_passes: expected a depth from 1 to %d, got %d\n",
+                                req_la.num_passes, req_loop_passes);
+                    continue;
+                } else if (!o.loop_dynamic_depth && req_loop_passes != 1 && req_loop_passes != req_la.num_passes) {
                     std::printf("ERR loop_passes: expected 1 (stock single-pass) or %d (loaded --loop-passes), got %d\n",
                                 req_la.num_passes, req_loop_passes);
                     continue;

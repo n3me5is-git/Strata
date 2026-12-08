@@ -433,6 +433,7 @@ private:
     const float* cyc_cd_omega_ = nullptr;             ///< ... per-token LoopCD omega slice for this chunk
     bool loop_req_set_ = false;                       ///< true after set_loop_request()
     bool loop_bypass_ = false;                        ///< per-request loop_passes == 1 stock 48-layer bypass
+    int loop_active_passes_ = 0;                     ///< 0 uses the loaded depth
     float loop_cd_omega_ = 0.0f;                      ///< per-request LoopCD-Hidden weight
     bool loop_cd_thinking_ = false;                   ///< per-request <think>-only LoopCD-Hidden gating
     bool loop_cd_in_thinking_ = false;                ///< thinking-span state at pos0 of this run/chunk
