@@ -207,6 +207,8 @@ def split_config(cfg: dict) -> dict:
 def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: bool = True) -> list:
     """The flags to add to the generic start's arguments, and the arguments `base_args` without a picture reader the engine cannot use: returns the full list.  The sidecar (Auto and On
     pass it; Off or no key: nothing) and the Loop file (only when its key is there) go in as qwen4_family says; pictures stay only on an engine that reads them."""
+    if cfg.get("qwen4_loop_dynamic_depth") is True:
+        raise ValueError("qwen4_loop_dynamic_depth is supported by the native CUDA Q4-lite host")
     from strata_control import qwen4_family
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
@@ -576,6 +578,11 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
                 print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
     loop_file = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     loop_on = qwen4_family.loop_drops_mtp(build, cfg.get("backend"), loop_file and Path(str(loop_file)).is_file() and loop_file)
+    if cfg.get("qwen4_loop_dynamic_depth") is True:
+        backend = str(cfg.get("backend") or "cuda").lower()
+        if backend != "cuda" or not loop_on:
+            raise ValueError("qwen4_loop_dynamic_depth requires a CUDA Q4-lite build and a local qwen4_loop adapter")
+        out = _without(out, ("--loop", "--loop-passes")) + ["--loop-passes", "3", "--loop-dynamic-depth"]
     want_df2 = str(cfg.get("drafting") or "").strip().lower() == "dflash2" and not draft_layer_off(cfg)
     df2_on = False
     if want_df2:

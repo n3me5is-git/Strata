@@ -442,6 +442,21 @@ class StrataServe(unittest.TestCase):
             with mock.patch.dict(F.LOOP_READY, {("strata", "cuda"): False}):
                 self.assertFalse(K.loop_direct_default(cfg))
 
+    def test_native_dynamic_loop_profile_loads_three_passes(self):
+        with tempfile.TemporaryDirectory() as d:
+            loop = Path(d) / F.LOOP_FILE
+            loop.write_bytes(b"x")
+            cfg = {**self.CFG, F.LOOP_CONFIG_KEY: str(loop), "qwen4_loop_dynamic_depth": True}
+            args = K.strata_engine_args(cfg, None, announce=False)
+            self.assertEqual(args.count("--loop-adapter"), 1)
+            self.assertEqual(args.count("--loop-passes"), 1)
+            self.assertEqual(args[args.index("--loop-passes") + 1], "3")
+            self.assertIn("--loop-dynamic-depth", args)
+            with self.assertRaisesRegex(ValueError, "requires a CUDA Q4-lite build"):
+                K.strata_engine_args({**cfg, F.LOOP_CONFIG_KEY: None}, None, announce=False)
+            with self.assertRaisesRegex(ValueError, "native CUDA Q4-lite host"):
+                K.extra_args(cfg, [], announce=False)
+
     def test_the_users_own_options_are_kept_when_the_engine_takes_them(self):
         cfg = {**self.CFG, "user_args": ["--chunk", "512"]}
         args = K.strata_engine_args(cfg, None, announce=False)

@@ -9,7 +9,10 @@ adapter at depth 3 and select depths 1, 2 or 3 for each request:
 strata-q4-lite --serve --model MODEL.strata --ple-gguf PLE.gguf --loop-adapter LOOP.safetensors --loop-passes 3 --loop-dynamic-depth
 ```
 
-In the HTTP server, pass `"loop_passes": 2` in the top-level request body.
+To start it through Terminal, use the built CUDA binary in the native model
+profile. Set `"qwen4_loop"` to the adapter's local path and add
+`"qwen4_loop_dynamic_depth": true`. The Terminal starts the adapter at depth 3.
+Pass `"loop_passes": 2` in the top-level HTTP request body.
 Omitting the field keeps the loaded depth. The depth switch keeps the model
 and adapter loaded and resets the KV and GDN prefix state. Requests at the
 same depth can reuse a matching prefix. Memory is reserved for the highest

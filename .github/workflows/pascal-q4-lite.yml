@@ -24,7 +24,7 @@ jobs:
         run: |
           python engine/tests/test_turbo3_pascal_wire.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m pip install jinja2 tokenizers
+          python -m pip install jinja2 regex tokenizers
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Set-Location terminal
           python -m unittest -q serve.test_loop_controls
