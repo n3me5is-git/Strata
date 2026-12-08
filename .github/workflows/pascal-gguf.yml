@@ -33,7 +33,7 @@ jobs:
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=amd64
           if errorlevel 1 exit /b 1
-          cmake -S engine -B build-pascal -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_TESTS=OFF -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_BUILD_INKLING2=OFF -DCMAKE_CUDA_ARCHITECTURES=61-real "-DCMAKE_CUDA_COMPILER=%CUDA_PATH%\bin\nvcc.exe"
+          cmake -S engine -B build-pascal -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_EXPERIMENTAL_SM60=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_TESTS=OFF -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_BUILD_INKLING2=OFF -DCMAKE_CUDA_ARCHITECTURES=61-real "-DCMAKE_CUDA_COMPILER=%CUDA_PATH%\bin\nvcc.exe"
           if errorlevel 1 exit /b 1
           cmake --build build-pascal --target strata --parallel 3
           if errorlevel 1 exit /b 1
