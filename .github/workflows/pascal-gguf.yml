@@ -18,7 +18,7 @@ jobs:
         with:
           cuda: '12.9.1'
           method: network
-          sub-packages: '["nvcc", "cudart"]'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
       - name: Check host tests
         shell: pwsh
         run: |
@@ -43,7 +43,11 @@ jobs:
           copy build-pascal\strata.exe package\
           copy "%CUDA_PATH%\bin\cudart64_12.dll" package\
           if errorlevel 1 exit /b 1
-          copy "%VCToolsRedistDir%x64\Microsoft.VC143.CRT\*.dll" package\
+          copy "%CUDA_PATH%\bin\cublas64_12.dll" package\
+  if errorlevel 1 exit /b 1
+  copy "%CUDA_PATH%\bin\cublasLt64_12.dll" package\
+  if errorlevel 1 exit /b 1
+  copy "%VCToolsRedistDir%x64\Microsoft.VC143.CRT\*.dll" package\
           if errorlevel 1 exit /b 1
           copy LICENSE package\
       - uses: actions/upload-artifact@v4
